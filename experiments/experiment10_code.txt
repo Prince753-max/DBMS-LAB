@@ -1,0 +1,167 @@
+/* DBMS Practical - Experiment 10: Query Optimization
+   Prepared by: Prince Bhandari
+   Dialect: MySQL 8
+   Dataset: 10,000 orders and 200 customers, generated deterministically.
+   Five query pairs compare real results, EXPLAIN plans and elapsed time.
+   Baseline: only primary keys. Optimized: added indexes and query rewrites.
+   Timings use SYSDATE(6), one pass per query, including statement overhead.
+   Small-data timings depend on cache/load and do not guarantee a speedup.
+   EXPLAIN ANALYZE separately reports actual iterator timings in milliseconds.
+*/
+CREATE TABLE exp10_digits (d INT PRIMARY KEY);
+INSERT INTO exp10_digits VALUES(0),(1),(2),(3),(4),(5),(6),(7),(8),(9);
+CREATE TABLE exp10_customers (
+    customer_id INT PRIMARY KEY, customer_name VARCHAR(60) NOT NULL
+) ENGINE=InnoDB;
+INSERT INTO exp10_customers
+SELECT n+1,CONCAT('Customer ',n+1)
+FROM (SELECT a.d+10*b.d+100*c.d AS n FROM exp10_digits a
+CROSS JOIN exp10_digits b CROSS JOIN exp10_digits c) nums WHERE n<200;
+CREATE TABLE exp10_orders (
+    order_id INT PRIMARY KEY, customer_id INT NOT NULL,
+    order_date DATE NOT NULL, city VARCHAR(40) NOT NULL,
+    status VARCHAR(12) NOT NULL, total DECIMAL(12,2) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
+INSERT INTO exp10_orders
+SELECT n+1,1+MOD(n,200),DATE_ADD('2025-01-01',INTERVAL MOD(n*17,730) DAY),
+    ELT(1+MOD(FLOOR(n/13),5),'Lucknow','Noida','Kanpur','Delhi','Mumbai'),
+    ELT(1+MOD(FLOOR(n/7),4),'Paid','Pending','Shipped','Cancelled'),
+    100+MOD(n*37,20000)
+FROM (SELECT a.d+10*b.d+100*c.d+1000*d.d AS n
+    FROM exp10_digits a CROSS JOIN exp10_digits b
+    CROSS JOIN exp10_digits c CROSS JOIN exp10_digits d) nums;
+CREATE TABLE exp10_benchmark (
+    query_no INT, phase VARCHAR(12), result_value BIGINT, elapsed_us BIGINT,
+    PRIMARY KEY(query_no,phase)
+);
+SELECT VERSION() AS mysql_version;
+SELECT COUNT(*) AS order_rows,COUNT(DISTINCT customer_id) AS customers
+FROM exp10_orders;
+ANALYZE TABLE exp10_orders,exp10_customers;
+
+-- Query 1: Date function to range (Before).
+SELECT 'Q1: Before: Date function to range' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders WHERE YEAR(order_date)=2026 AND MONTH(order_date)=10;
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders WHERE YEAR(order_date)=2026 AND MONTH(order_date)=10;
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders WHERE YEAR(order_date)=2026 AND MONTH(order_date)=10;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(1,'Before',@result,@elapsed);
+
+-- Query 2: Case function to indexed equality (Before).
+SELECT 'Q2: Before: Case function to indexed equality' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders WHERE LOWER(city)='lucknow';
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders WHERE LOWER(city)='lucknow';
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders WHERE LOWER(city)='lucknow';
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(2,'Before',@result,@elapsed);
+
+-- Query 3: Correlated aggregate to grouped join (Before).
+SELECT 'Q3: Before: Correlated aggregate to grouped join' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_customers c WHERE (SELECT SUM(o.total) FROM exp10_orders o WHERE o.customer_id=c.customer_id)>500000;
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_customers c WHERE (SELECT SUM(o.total) FROM exp10_orders o WHERE o.customer_id=c.customer_id)>500000;
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_customers c WHERE (SELECT SUM(o.total) FROM exp10_orders o WHERE o.customer_id=c.customer_id)>500000;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(3,'Before',@result,@elapsed);
+
+-- Query 4: Cast join to integer join (Before).
+SELECT 'Q4: Before: Cast join to integer join' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders o JOIN exp10_customers c ON CAST(o.customer_id AS CHAR)=CAST(c.customer_id AS CHAR) WHERE c.customer_id BETWEEN 10 AND 20;
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders o JOIN exp10_customers c ON CAST(o.customer_id AS CHAR)=CAST(c.customer_id AS CHAR) WHERE c.customer_id BETWEEN 10 AND 20;
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders o JOIN exp10_customers c ON CAST(o.customer_id AS CHAR)=CAST(c.customer_id AS CHAR) WHERE c.customer_id BETWEEN 10 AND 20;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(4,'Before',@result,@elapsed);
+
+-- Query 5: Top ten sort to ordered covering index (Before).
+SELECT 'Q5: Before: Top ten sort to ordered covering index' AS query_label;
+EXPLAIN SELECT COALESCE(SUM(order_id),0) FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+EXPLAIN ANALYZE SELECT COALESCE(SUM(order_id),0) FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SET @started=SYSDATE(6);
+SELECT COALESCE(SUM(order_id),0) INTO @result FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(5,'Before',@result,@elapsed);
+
+-- Optimization: predicates can use these indexes directly.
+-- Q1: range avoids YEAR/MONTH on each row.
+-- Q2: the explicit case-insensitive collation makes equality equivalent
+--     for this controlled ASCII city dataset.
+-- Q3: aggregate once; customer/total index covers the grouped scan.
+-- Q4: join integer keys directly, avoiding casts on both sides.
+-- Q5: index matches equality plus deterministic mixed-direction ordering.
+CREATE INDEX exp10_idx_date ON exp10_orders(order_date);
+CREATE INDEX exp10_idx_city ON exp10_orders(city);
+CREATE INDEX exp10_idx_customer_total ON exp10_orders(customer_id,total);
+CREATE INDEX exp10_idx_status_total ON exp10_orders(status,total DESC,order_id ASC);
+ANALYZE TABLE exp10_orders;
+
+-- Query 1: Date function to range (After).
+SELECT 'Q1: After: Date function to range' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders WHERE order_date>='2026-10-01' AND order_date<'2026-11-01';
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders WHERE order_date>='2026-10-01' AND order_date<'2026-11-01';
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders WHERE order_date>='2026-10-01' AND order_date<'2026-11-01';
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(1,'After',@result,@elapsed);
+
+-- Query 2: Case function to indexed equality (After).
+SELECT 'Q2: After: Case function to indexed equality' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders WHERE city='Lucknow';
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders WHERE city='Lucknow';
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders WHERE city='Lucknow';
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(2,'After',@result,@elapsed);
+
+-- Query 3: Correlated aggregate to grouped join (After).
+SELECT 'Q3: After: Correlated aggregate to grouped join' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_customers c JOIN (SELECT customer_id FROM exp10_orders GROUP BY customer_id HAVING SUM(total)>500000) g ON g.customer_id=c.customer_id;
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_customers c JOIN (SELECT customer_id FROM exp10_orders GROUP BY customer_id HAVING SUM(total)>500000) g ON g.customer_id=c.customer_id;
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_customers c JOIN (SELECT customer_id FROM exp10_orders GROUP BY customer_id HAVING SUM(total)>500000) g ON g.customer_id=c.customer_id;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(3,'After',@result,@elapsed);
+
+-- Query 4: Cast join to integer join (After).
+SELECT 'Q4: After: Cast join to integer join' AS query_label;
+EXPLAIN SELECT COUNT(*) FROM exp10_orders o JOIN exp10_customers c ON o.customer_id=c.customer_id WHERE c.customer_id BETWEEN 10 AND 20;
+EXPLAIN ANALYZE SELECT COUNT(*) FROM exp10_orders o JOIN exp10_customers c ON o.customer_id=c.customer_id WHERE c.customer_id BETWEEN 10 AND 20;
+SET @started=SYSDATE(6);
+SELECT COUNT(*) INTO @result FROM exp10_orders o JOIN exp10_customers c ON o.customer_id=c.customer_id WHERE c.customer_id BETWEEN 10 AND 20;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(4,'After',@result,@elapsed);
+
+-- Query 5: Top ten sort to ordered covering index (After).
+SELECT 'Q5: After: Top ten sort to ordered covering index' AS query_label;
+EXPLAIN SELECT COALESCE(SUM(order_id),0) FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+EXPLAIN ANALYZE SELECT COALESCE(SUM(order_id),0) FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SET @started=SYSDATE(6);
+SELECT COALESCE(SUM(order_id),0) INTO @result FROM (SELECT order_id FROM exp10_orders WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SET @elapsed=TIMESTAMPDIFF(MICROSECOND,@started,SYSDATE(6));
+INSERT INTO exp10_benchmark VALUES(5,'After',@result,@elapsed);
+
+-- Compare actual measurements; values below 1 mean this pass was slower.
+SELECT b.query_no,b.result_value AS before_result,a.result_value AS after_result,
+    b.result_value=a.result_value AS same_result,
+    b.elapsed_us AS before_us,a.elapsed_us AS after_us,
+    ROUND(b.elapsed_us/NULLIF(a.elapsed_us,0),2) AS observed_speedup
+FROM exp10_benchmark b JOIN exp10_benchmark a ON a.query_no=b.query_no
+WHERE b.phase='Before' AND a.phase='After' ORDER BY b.query_no;
+
+-- Stronger equivalence check for Q5: compare every ordered ID, not just SUM.
+-- FORCE INDEX(PRIMARY) supplies the original scan/sort access path only for
+-- verification; performance comparisons above use the optimizer's choices.
+SELECT GROUP_CONCAT(order_id ORDER BY total DESC,order_id ASC) INTO @top_before
+FROM (SELECT order_id,total FROM exp10_orders FORCE INDEX(PRIMARY)
+    WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SELECT GROUP_CONCAT(order_id ORDER BY total DESC,order_id ASC) INTO @top_after
+FROM (SELECT order_id,total FROM exp10_orders
+    WHERE status='Paid' ORDER BY total DESC,order_id ASC LIMIT 10) t;
+SELECT @top_before AS baseline_top_ids,@top_after AS indexed_top_ids,
+    @top_before=@top_after AS identical_top_ten;
+SELECT COUNT(*) AS dataset_rows FROM exp10_orders;
+SHOW INDEX FROM exp10_orders;
+-- Result: interpret actual plans alongside timings. Indexes add storage and
+-- write overhead; benchmarks here exclude index construction and data load.
