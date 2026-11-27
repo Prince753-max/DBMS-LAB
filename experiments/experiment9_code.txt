@@ -1,6 +1,5 @@
 /* DBMS Practical - Experiment 9: Railway Booking Indexes
-   Prepared by: Adarsh Tiwari
-   Student UID: 25LBCS3047
+   Prepared by: Prince Bhandari
    Dialect: MySQL 8
    Dataset: exactly 5,000 deterministic bookings.
    Compare identical queries with only PRIMARY, a single-column index,

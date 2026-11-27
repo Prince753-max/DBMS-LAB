@@ -1,6 +1,5 @@
 /* DBMS Practical - Experiment 7: Normalization
-   Prepared by: Adarsh Tiwari
-   Student UID: 25LBCS3047
+   Prepared by: Prince Bhandari
    Topic: Sales normalization from UNF to 1NF, 2NF, 3NF and BCNF
    Dialect: MySQL 8
    Self-contained teaching dataset; uses only exp7_ tables.

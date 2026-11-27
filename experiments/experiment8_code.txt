@@ -1,6 +1,5 @@
 /* DBMS Practical - Experiment 8: Transactions and Isolation
-   Prepared by: Adarsh Tiwari
-   Student UID: 25LBCS3047
+   Prepared by: Prince Bhandari
    Dialect: MySQL 8, InnoDB
    Five self-contained batches, including real concurrent DB sessions.
    Session A is this client; scheduled events run Session B on the same DB.
